@@ -1376,16 +1376,18 @@ impl<'a> ExprPlanner<'a> {
                 .effective_value_scope(&self.record_type)?
                 .as_ref()
             {
-                DataScope::Attribute(attrs_id, key, path) => {
-                    Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
-                        scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
-                        eval: LeafEval::new_df_expr_with_key_case(
-                            lit(true),
-                            false,
-                            self.attr_key_case_sensitive,
-                        )?,
-                    }))))
-                }
+                // The result has no row for a record without the attribute, for which the value is
+                // also null, so negate the not-null check. It is not enough to check that the
+                // attribute exists, because the other arguments of the function can be null.
+                DataScope::Attribute(_, _, _) => Ok(Some(ScopedExpr::BitmapNot(Box::new(
+                    ScopedExpr::JoinAndEval {
+                        children: vec![value.expr],
+                        default_null_children: true,
+                        align_children_to_record: false,
+                        short_circuit: None,
+                        eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_not_null(), false)?,
+                    },
+                )))),
                 _ => Ok(Some(ScopedExpr::JoinAndEval {
                     children: vec![value.expr],
                     default_null_children: true,

@@ -1003,6 +1003,87 @@ async fn test_filter_result_of_function_call_with_func_result_as_arg_is_null_as_
     );
 }
 
+/// Scenario: the result of a function over resource attributes is compared to null, where the first
+/// argument is always present and another argument (a second attribute, or a transport header value)
+/// can be missing.
+/// Guarantees: a row is kept when any argument is null, not only when the first attribute is missing
+#[tokio::test]
+async fn test_filter_result_of_function_call_is_null_when_any_arg_is_null() {
+    let context = HeaderContext::text("foo", ContextEntryTake::All);
+    let pipeline_options = PipelineOptions {
+        node_bindings: context.node_bindings(),
+        ..Default::default()
+    };
+
+    let resource_logs = |event_name: &str, attributes: Vec<KeyValue>| {
+        ResourceLogs::new(
+            Resource::build().attributes(attributes).finish(),
+            vec![ScopeLogs::new(
+                InstrumentationScope::default(),
+                vec![LogRecord::build().event_name(event_name).finish()],
+            )],
+        )
+    };
+    let input_batch = otlp_to_otap(&OtlpProtoMessage::Logs(LogsData::new(vec![
+        resource_logs(
+            "x_and_y",
+            vec![
+                KeyValue::new("x", AnyValue::new_string("bar")),
+                KeyValue::new("y", AnyValue::new_string("bar")),
+            ],
+        ),
+        resource_logs(
+            "only_x",
+            vec![KeyValue::new("x", AnyValue::new_string("bar"))],
+        ),
+        resource_logs(
+            "only_y",
+            vec![KeyValue::new("y", AnyValue::new_string("bar"))],
+        ),
+        resource_logs("no_attributes", vec![]),
+    ])));
+
+    for (query, header_values, expected) in [
+        (
+            r#"signals | where replace(resource.attributes["x"], resource.attributes["y"], "z") == null"#,
+            vec!["bar"],
+            vec!["only_x", "only_y", "no_attributes"],
+        ),
+        (
+            r#"signals | where replace(resource.attributes["x"], transport_header_string_value("foo"), "z") == null"#,
+            vec!["bar"],
+            vec!["only_y", "no_attributes"],
+        ),
+        (
+            r#"signals | where replace(resource.attributes["x"], transport_header_string_value("foo"), "z") == null"#,
+            vec![],
+            vec!["x_and_y", "only_x", "only_y", "no_attributes"],
+        ),
+    ] {
+        let result = execute_pipeline(
+            query,
+            pipeline_options.clone(),
+            input_batch.clone(),
+            context.with_text(&header_values),
+        )
+        .await;
+        let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+            panic!("invalid signal type");
+        };
+        let kept: Vec<_> = result
+            .resource_logs
+            .iter()
+            .flat_map(|resource_logs| &resource_logs.scope_logs)
+            .flat_map(|scope_logs| &scope_logs.log_records)
+            .map(|log_record| log_record.event_name.as_str())
+            .collect();
+        assert_eq!(
+            kept, expected,
+            "{query} with header values {header_values:?}"
+        );
+    }
+}
+
 // Scenario: transport_header_string_value used in a filter comparison predicate
 /// Guarantees: the string value can be compared against a literal in a where clause
 #[tokio::test]
